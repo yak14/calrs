@@ -2184,8 +2184,8 @@ pub(super) async fn delete_ended_booking_rows(
     let mut tx = pool.begin().await.map_err(DeleteEndedError::Database)?;
     let mut uids = Vec::with_capacity(ids.len());
     for id in ids {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT b.uid, b.status FROM bookings b
+        let row: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT b.uid, b.status, b.resource_release_version FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
              WHERE b.id = ? AND a.user_id = ?",
@@ -2195,7 +2195,7 @@ pub(super) async fn delete_ended_booking_rows(
         .fetch_optional(&mut *tx)
         .await
         .map_err(DeleteEndedError::Database)?;
-        let Some((uid, status)) = row else {
+        let Some((uid, status, release_version)) = row else {
             return Err(DeleteEndedError::NotAllowed);
         };
         if status != "cancelled" && status != "declined" {
@@ -2221,35 +2221,37 @@ pub(super) async fn delete_ended_booking_rows(
         if pending.0 != 0 || pending.1 != 0 || pending.2 != 0 || pending.3 != 0 || pending.4 != 0 {
             return Err(DeleteEndedError::PendingSideEffects);
         }
-        // Legacy bookings predate the release ledger. Require a successful
-        // remote DELETE for every currently attached writable resource, even
-        // when an earlier failed release already removed its local cache row.
-        let targets: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT r.id, r.feed_url, r.caldav_url FROM resources r
-             WHERE r.id = (SELECT assigned_resource_id FROM bookings WHERE id = ?)
-                OR r.id IN (SELECT resource_id FROM event_type_resources
-                            WHERE event_type_id = (SELECT event_type_id FROM bookings WHERE id = ?))",
-        )
-        .bind(id)
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(DeleteEndedError::Database)?;
-        for (resource_id, feed_url, caldav_url) in targets {
-            let writable = caldav_url.as_deref().is_some_and(|url| !url.is_empty())
-                || crate::resources::derive_caldav_url(&feed_url).is_some();
-            if writable {
-                let released: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM booking_resource_releases
-                     WHERE booking_uid = ? AND resource_id = ? AND released_at IS NOT NULL",
-                )
-                .bind(&uid)
-                .bind(&resource_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(DeleteEndedError::Database)?;
-                if released == 0 {
-                    return Err(DeleteEndedError::PendingSideEffects);
+        if release_version == 0 {
+            // Legacy bookings predate the release ledger. Require a successful
+            // remote DELETE for every currently attached writable resource, even
+            // when an earlier failed release already removed its local cache row.
+            let targets: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT r.id, r.feed_url, r.caldav_url FROM resources r
+                 WHERE r.id = (SELECT assigned_resource_id FROM bookings WHERE id = ?)
+                    OR r.id IN (SELECT resource_id FROM event_type_resources
+                                WHERE event_type_id = (SELECT event_type_id FROM bookings WHERE id = ?))",
+            )
+            .bind(id)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(DeleteEndedError::Database)?;
+            for (resource_id, feed_url, caldav_url) in targets {
+                let writable = caldav_url.as_deref().is_some_and(|url| !url.is_empty())
+                    || crate::resources::derive_caldav_url(&feed_url).is_some();
+                if writable {
+                    let released: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM booking_resource_releases
+                         WHERE booking_uid = ? AND resource_id = ? AND released_at IS NOT NULL",
+                    )
+                    .bind(&uid)
+                    .bind(&resource_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(DeleteEndedError::Database)?;
+                    if released == 0 {
+                        return Err(DeleteEndedError::PendingSideEffects);
+                    }
                 }
             }
         }

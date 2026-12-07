@@ -1013,6 +1013,19 @@ pub(super) async fn resource_write_candidates(
     out
 }
 
+// Serialize resource writes and releases for the same booking without
+// holding the global availability lock across network requests.
+// A bounded set of locks avoids retaining one mutex per historical booking.
+fn resource_operation_lock(booking_uid: &str) -> &'static tokio::sync::Mutex<()> {
+    use std::hash::{Hash, Hasher};
+
+    static LOCKS: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    booking_uid.hash(&mut hasher);
+    &LOCKS[(hasher.finish() % LOCKS.len() as u64) as usize]
+}
+
 /// Push the booking into each required resource calendar (reservation).
 /// Uses the booking's own uid, so a re-push (reschedule) overwrites in
 /// place. Failure is non-fatal: the booking stays confirmed and calrs' own
@@ -1023,6 +1036,7 @@ pub(super) async fn resource_push_booking(
     booking_uid: &str,
     details: &crate::email::BookingDetails,
 ) {
+    let _operation_guard = resource_operation_lock(booking_uid).lock().await;
     let targets = booking_resources_to_reserve(pool, booking_uid, false).await;
     if targets.is_empty() {
         return;
@@ -1048,21 +1062,6 @@ pub(super) async fn resource_push_booking(
             tracing::debug!(resource_id = %resource_id, "resource reservation skipped: read-only (no CalDAV URL)");
             continue;
         };
-        // Record uncertainty before network I/O: a process can stop after
-        // the PUT succeeds but before it sees the response.
-        if let Err(e) = sqlx::query(
-            "INSERT INTO booking_resource_releases (booking_uid, resource_id, released_at)
-             VALUES (?, ?, NULL)
-             ON CONFLICT(booking_uid, resource_id) DO UPDATE SET released_at = NULL",
-        )
-        .bind(booking_uid)
-        .bind(resource_id)
-        .execute(pool)
-        .await
-        {
-            tracing::error!(resource_id = %resource_id, uid = %booking_uid, error = %e, "resource reservation not tracked; skipping remote write");
-            continue;
-        }
         let candidates = resource_write_candidates(
             pool,
             key,
@@ -1075,6 +1074,30 @@ pub(super) async fn resource_push_booking(
         if candidates.is_empty() {
             tracing::warn!(resource_id = %resource_id, uid = %booking_uid, "resource reservation skipped: no write credentials available");
             continue;
+        }
+        // Record uncertainty before network I/O: a process can stop after
+        // the PUT succeeds but before it sees the response.
+        match sqlx::query(
+            "INSERT INTO booking_resource_releases (booking_uid, resource_id, released_at)
+             SELECT ?, ?, NULL FROM bookings
+             WHERE uid = ? AND status = 'confirmed'
+             ON CONFLICT(booking_uid, resource_id) DO UPDATE SET released_at = NULL",
+        )
+        .bind(booking_uid)
+        .bind(resource_id)
+        .bind(booking_uid)
+        .execute(pool)
+        .await
+        {
+            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(_) => {
+                tracing::debug!(uid = %booking_uid, "resource reservation skipped: booking no longer confirmed");
+                return;
+            }
+            Err(e) => {
+                tracing::error!(resource_id = %resource_id, uid = %booking_uid, error = %e, "resource reservation not tracked; skipping remote write");
+                continue;
+            }
         }
         let mut written = false;
         for (username, password) in &candidates {
@@ -1328,6 +1351,7 @@ pub(super) async fn resource_release_one(
     booking_uid: &str,
     resource_id: &str,
 ) {
+    let _operation_guard = resource_operation_lock(booking_uid).lock().await;
     let row: Option<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT feed_url, caldav_url, caldav_username, caldav_password FROM resources WHERE id = ?",
     )
@@ -1386,29 +1410,44 @@ async fn release_reservation_target(
             tracing::error!(resource_id = %resource_id, uid = %booking_uid, "resource reservation could not be released; remove the event manually from the resource calendar");
         }
         if deleted {
-            let result = sqlx::query(
-                "INSERT INTO booking_resource_releases (booking_uid, resource_id, released_at)
-                 VALUES (?, ?, datetime('now'))
-                 ON CONFLICT(booking_uid, resource_id) DO UPDATE SET released_at = excluded.released_at",
-            )
-            .bind(booking_uid)
-            .bind(resource_id)
-            .execute(pool)
-            .await;
-            if let Err(e) = result {
-                tracing::error!(resource_id = %resource_id, uid = %booking_uid, error = %e, "resource release outcome not recorded");
-                return;
-            }
-            let _ = sqlx::query("DELETE FROM resource_events WHERE resource_id = ? AND uid = ?")
-                .bind(resource_id)
+            let result: Result<(), sqlx::Error> = async {
+                let mut tx = pool.begin().await?;
+
+                sqlx::query(
+                    "INSERT INTO booking_resource_releases (booking_uid, resource_id, released_at)
+                     VALUES (?, ?, datetime('now'))
+                     ON CONFLICT(booking_uid, resource_id) DO UPDATE SET released_at = excluded.released_at",
+                )
                 .bind(booking_uid)
-                .execute(pool)
-                .await;
+                .bind(resource_id)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query("DELETE FROM resource_events WHERE resource_id = ? AND uid = ?")
+                    .bind(resource_id)
+                    .bind(booking_uid)
+                    .execute(&mut *tx)
+                    .await?;
+
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = result {
+                tracing::error!(
+                    resource_id = %resource_id,
+                    uid = %booking_uid,
+                    error = %e,
+                    "resource release outcome and cache cleanup not committed"
+                );
+            }
         }
     }
 }
 
 pub(crate) async fn resource_delete_booking(pool: &SqlitePool, key: &[u8; 32], booking_uid: &str) {
+    let _operation_guard = resource_operation_lock(booking_uid).lock().await;
     let targets = booking_resources_to_reserve(pool, booking_uid, true).await;
     for (resource_id, caldav_url, service_user, service_pw) in &targets {
         release_reservation_target(
