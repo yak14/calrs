@@ -2117,7 +2117,11 @@ pub(super) async fn delete_ended_bookings(
 /// verified as an ended booking owned by this host. The deletion itself still
 /// rechecks ownership, status and release evidence in one transaction.
 async fn retry_ended_resource_releases(state: &AppState, user_id: &str, ids: &[String]) {
-    if ids.is_empty() || ids.len() > 100 {
+    if ids.is_empty()
+        || ids.len() > 100
+        || ids.iter().any(|id| id.is_empty() || id.len() > 100)
+        || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
+    {
         return;
     }
     let mut uids = Vec::with_capacity(ids.len());
@@ -2126,7 +2130,7 @@ async fn retry_ended_resource_releases(state: &AppState, user_id: &str, ids: &[S
             "SELECT b.uid, b.status FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
-             WHERE b.id = ? AND a.user_id = ?",
+             WHERE b.id = ? AND a.user_id = ? AND b.cancellation_in_progress = 0",
         )
         .bind(id)
         .bind(user_id)
@@ -2142,6 +2146,8 @@ async fn retry_ended_resource_releases(state: &AppState, user_id: &str, ids: &[S
         }
     }
     for uid in uids {
+        super::write_targets::retry_finished_calendar_writes(&state.pool, &state.secret_key, &uid)
+            .await;
         resource_delete_booking(&state.pool, &state.secret_key, &uid).await;
     }
 }
@@ -2184,8 +2190,12 @@ pub(super) async fn delete_ended_booking_rows(
     let mut tx = pool.begin().await.map_err(DeleteEndedError::Database)?;
     let mut uids = Vec::with_capacity(ids.len());
     for id in ids {
-        let row: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT b.uid, b.status, b.resource_release_version FROM bookings b
+        let row: Option<(String, String, i64, bool)> = sqlx::query_as(
+            "SELECT b.uid, b.status, b.resource_release_version,
+                    COALESCE(b.status = 'declined' AND b.first_confirmed_at IS NULL
+                        AND datetime(b.created_at) > (SELECT datetime(applied_at)
+                            FROM _migrations WHERE name = '071_booking_first_confirmed'), 0)
+             FROM bookings b
              JOIN event_types et ON et.id = b.event_type_id
              JOIN accounts a ON a.id = et.account_id
              WHERE b.id = ? AND a.user_id = ?",
@@ -2195,11 +2205,24 @@ pub(super) async fn delete_ended_booking_rows(
         .fetch_optional(&mut *tx)
         .await
         .map_err(DeleteEndedError::Database)?;
-        let Some((uid, status, release_version)) = row else {
+        let Some((uid, status, release_version, never_confirmed)) = row else {
             return Err(DeleteEndedError::NotAllowed);
         };
         if status != "cancelled" && status != "declined" {
             return Err(DeleteEndedError::NotAllowed);
+        }
+        let outstanding: i64 = sqlx::query_scalar(
+            "SELECT cancellation_in_progress
+                  + (SELECT COUNT(*) FROM booking_calendar_write_intents WHERE booking_uid = ?)
+             FROM bookings WHERE uid = ?",
+        )
+        .bind(&uid)
+        .bind(&uid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(DeleteEndedError::Database)?;
+        if outstanding != 0 {
+            return Err(DeleteEndedError::PendingSideEffects);
         }
         let pending: (i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM booking_write_copies WHERE booking_uid = ?),
@@ -2221,7 +2244,7 @@ pub(super) async fn delete_ended_booking_rows(
         if pending.0 != 0 || pending.1 != 0 || pending.2 != 0 || pending.3 != 0 || pending.4 != 0 {
             return Err(DeleteEndedError::PendingSideEffects);
         }
-        if release_version == 0 {
+        if release_version == 0 && !never_confirmed {
             // Legacy bookings predate the release ledger. Require a successful
             // remote DELETE for every currently attached writable resource, even
             // when an earlier failed release already removed its local cache row.
@@ -2365,7 +2388,7 @@ pub(super) async fn host_cancel_booking(
     // cancel a booking that changed state meanwhile. Ending a confirmed
     // booking bumps its SEQUENCE, so the CANCEL outranks the copy its holders
     // have (RFC 5546, migration 072).
-    let changed = sqlx::query("UPDATE bookings SET status = ?, pending_expires_at = NULL, pending_since = NULL, pending_reminder_sent_at = NULL, ics_sequence = CASE status WHEN 'confirmed' THEN ics_sequence + 1 ELSE ics_sequence END WHERE id = ? AND status = ?")
+    let changed = sqlx::query("UPDATE bookings SET status = ?, cancellation_in_progress = 1, pending_expires_at = NULL, pending_since = NULL, pending_reminder_sent_at = NULL, ics_sequence = CASE status WHEN 'confirmed' THEN ics_sequence + 1 ELSE ics_sequence END WHERE id = ? AND status = ?")
         .bind(new_status)
         .bind(&bid)
         .bind(&prev_status)
@@ -2508,6 +2531,7 @@ pub(super) async fn host_cancel_booking(
         .await;
     }
 
+    crate::db::finish_booking_cancellation(&state.pool, &bid).await;
     HostCancel::Done(new_status)
 }
 

@@ -24,7 +24,7 @@
   <a class="tt-link" href="/dashboard/bookings/{{ b.id }}/notes?back=bookings">{{ b.event_title }}<span class="sr-only">, {{ t("host-notes-title") }}</span></a>
 {%- endmacro %}
 {% macro dated_time(b) -%}
-  {% if b.when %}<time class="tt-time" datetime="{{ b.when.iso }}" title="{{ b.when.long_date }}">{{ b.when.rel_day }} {{ b.when.start }}<small>{{ b.when.until }}</small></time>
+  {% if b.when %}<time class="tt-time" datetime="{{ b.when.iso }}" title="{{ b.when.long_date }}" data-confirm="{{ b.when.long_date }} {{ b.when.time_range }} {{ b.when.tz_label }}">{{ b.when.rel_day }} {{ b.when.start }}<small>{{ b.when.until }}</small></time>
   {% else %}<span class="tt-time">{{ b.start_at }}</span>{% endif %}
 {%- endmacro %}
 <style>
@@ -280,7 +280,7 @@
       return [
         who ? who.textContent.trim() : box.value,
         title ? title.textContent.trim() : '',
-        time ? (time.getAttribute('title') || time.textContent.trim()) : ''
+        time ? (time.getAttribute('data-confirm') || time.textContent.trim()) : ''
       ].filter(Boolean).join(' | ');
     });
 

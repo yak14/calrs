@@ -764,6 +764,7 @@ pub async fn run(pool: &SqlitePool, key: &[u8; 32], cmd: BookingCommands) -> Res
                             }
                         }
                     }
+                    crate::db::finish_booking_cancellation(pool, &full_id).await;
                 }
                 None => {
                     println!("{} No confirmed booking found matching '{}'", "✗".red(), id);
@@ -787,7 +788,7 @@ async fn cancel_if_confirmed(
     reason: Option<String>,
 ) -> Result<bool> {
     let updated = sqlx::query(
-        "UPDATE bookings SET status = 'cancelled', ics_sequence = ics_sequence + 1 WHERE id = ? AND status = 'confirmed'",
+        "UPDATE bookings SET status = 'cancelled', cancellation_in_progress = 1, ics_sequence = ics_sequence + 1 WHERE id = ? AND status = 'confirmed'",
     )
     .bind(booking_id)
     .execute(pool)
